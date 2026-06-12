@@ -7,7 +7,10 @@ Machine-agnostic deployment of a reverse SSH tunnel for any Ubuntu-based host
 `install.sh`.
 
 Plain `ssh` supervised by systemd — no autossh
-(see [Why plain ssh, not autossh](#why-plain-ssh-not-autossh)).
+(see [Why plain ssh, not autossh](#why-plain-ssh-not-autossh)). By default the
+tunnel lands on the **gateway's loopback** (`127.0.0.1:<port>`): you reach the
+machine by jumping through the gateway, and nothing is exposed to the internet
+(see [Connecting to a tunneled machine](#connecting-to-a-tunneled-machine)).
 
 ## New machine in 3 steps
 
@@ -23,24 +26,57 @@ Plain `ssh` supervised by systemd — no autossh
    # --user defaults to the sudo'ing user; see --help for the rest
    ```
 
-3. **Paste the printed `restrict,port-forwarding,permitlisten="..."` line**
-   into `~tunneler/.ssh/authorized_keys` on the gateway. The service is already
+3. **Paste the printed `restrict,...` line** into
+   `~tunneler/.ssh/authorized_keys` on the gateway. The service is already
    retry-looping (10 s interval) and connects as soon as the key is accepted.
 
 Verify: `systemctl status ssh-reverse-tunnel` locally,
-`ss -tlnp | grep :<port>` on the gateway, then `ssh -p <port> <you>@<gw-host>`
-from anywhere.
+`ss -tlnp | grep :<port>` on the gateway, then
+`ssh -J <you>@<gw-host> -p <port> <user>@127.0.0.1` from anywhere — or set up
+the [config alias](#connecting-to-a-tunneled-machine) and just `ssh <host>`.
 
 ## Gateway one-time setup
 
 - A `tunneler` user exists (normal user with a locked password is fine).
-- `GatewayPorts clientspecified` (or `yes`) in the gateway's `sshd_config` —
-  **required** because the clients bind `0.0.0.0:<port>`; without it the bind
-  silently lands on the gateway's 127.0.0.1.
-- `AllowTcpForwarding yes` (the OpenSSH default).
-- The printed `authorized_keys` options pin each key to exactly its claimed
-  port (`permitlisten`) and disable everything else (`restrict`), so a stolen
-  tunnel key can't open shells or grab another machine's port.
+- `AllowTcpForwarding yes` (the OpenSSH default). With the default loopback
+  bind, that's it — no other sshd_config changes needed.
+- Only if a client uses `--bind-addr 0.0.0.0`: `GatewayPorts clientspecified`
+  (or `yes`) in the gateway's `sshd_config` — without it the bind silently
+  lands on the gateway's 127.0.0.1 anyway.
+- The printed `authorized_keys` options make each tunnel key single-purpose:
+  `restrict` disables everything, `port-forwarding` re-enables forwarding,
+  `permitlisten` pins the key to exactly its claimed port, and `permitopen`
+  pins outbound forwards to a dead end — so a stolen tunnel key can't open
+  shells, grab another machine's port, or pivot through the gateway.
+
+## Connecting to a tunneled machine
+
+With the default loopback bind, connect by jumping through the gateway with
+**your own** gateway account (the tunneler key is listen-only and cannot be
+used as the jump). Add to `~/.ssh/config` on the machine you connect *from* —
+`install.sh` prints this snippet pre-filled:
+
+```
+Host example-host-a
+    HostName 127.0.0.1          # loopback ON the gateway, not your machine
+    Port 2222                   # the claimed tunnel port
+    User alice                  # your account on the tunneled machine
+    IdentityFile ~/.ssh/your_key_for_example-host-a
+    ProxyJump gateway
+
+Host gateway
+    HostName gw.example.com
+    User you                    # your own gateway account
+```
+
+Then simply `ssh example-host-a`.
+
+**Exposure tradeoff:** the default keeps each tunneled sshd reachable only by
+people who can already log into the gateway. `--bind-addr 0.0.0.0` instead
+exposes the port to anything that can reach the gateway (direct
+`ssh -p <port> <user>@<gw-host>`, no jump) — it requires
+`GatewayPorts clientspecified` on the gateway; weigh the exposure before
+using it.
 
 ## Why plain ssh, not autossh
 
@@ -79,21 +115,22 @@ directly:
   Re-running `install.sh` never overwrites an existing env file or key — only
   the unit and drop-in are rewritten.
 
+## Limitations
+
+One tunnel per client host: the unit name, env file, and key path are fixed
+(`ssh-reverse-tunnel.service`, `/etc/default/ssh-reverse-tunnel`,
+`~/.ssh/tunnel_<hostname>_ed25519`). If you ever need several tunnels from one
+machine, a templated `ssh-reverse-tunnel@.service` with per-instance env files
+is the natural extension point.
+
 ## Troubleshooting
 
 | Symptom | Cause / fix |
 |---|---|
 | Start fails with assert on `10-user.conf` | `User=` drop-in missing — re-run `install.sh` |
 | `Permission denied (publickey)` loop in journal | pubkey not yet in the gateway's `authorized_keys` (step 3) |
+| Client IP banned by the gateway (fail2ban/sshguard) | the 10 s retry loop fails auth until step 3 is done — paste the key promptly, or whitelist the client IP first |
 | `remote port forwarding failed` | port collision on the gateway — check your [PORTS.md](./PORTS.md) |
 | `Host key verification failed` | known_hosts not seeded (e.g. `--skip-keyscan`) — re-run `install.sh` or `ssh-keyscan -H <gw> >> ~/.ssh/known_hosts` |
 | Restarts every ~40 s, `Connection timed out` in journal | gateway unreachable — `ConnectTimeout=30` + `RestartSec=10` cycling as designed |
-| Tunnel up but unreachable from outside | gateway missing `GatewayPorts clientspecified` |
-
-## Publishing this kit
-
-To put your copy on GitHub later (from the repo root):
-
-```bash
-gh repo create ssh-reverse-tunnel-service --public --source . --push
-```
+| Tunnel up but direct `ssh -p <port> <gw-host>` is refused | expected with the default loopback bind — use the [ProxyJump config](#connecting-to-a-tunneled-machine); direct access needs `--bind-addr 0.0.0.0` + `GatewayPorts clientspecified` |

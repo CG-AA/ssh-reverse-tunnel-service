@@ -7,7 +7,7 @@
 #
 # Usage:
 #   sudo ./install.sh --user alice --gateway tunneler@gw.example --port 2223 \
-#        [--gateway-ssh-port 22] [--forward localhost:22] [--bind-addr 0.0.0.0] \
+#        [--gateway-ssh-port 22] [--forward localhost:22] [--bind-addr 127.0.0.1] \
 #        [--skip-keyscan] [--no-enable]
 #
 # Claim the --port in PORTS.md BEFORE running — two clients on the same
@@ -36,8 +36,10 @@ Options:
   --user NAME            local user the service runs as (default: $SUDO_USER)
   --gateway-ssh-port N   port the gateway's sshd listens on (default: 22)
   --forward HOST:PORT    local endpoint to expose (default: localhost:22)
-  --bind-addr ADDR       bind address on the gateway (default: 0.0.0.0;
-                         needs GatewayPorts clientspecified on the gateway)
+  --bind-addr ADDR       bind address on the gateway (default: 127.0.0.1 —
+                         reach it via ProxyJump through the gateway; 0.0.0.0
+                         exposes the port publicly and needs GatewayPorts
+                         clientspecified on the gateway)
   --skip-keyscan         don't seed known_hosts (gateway unreachable right now)
   --no-enable            install everything but don't enable/start the service
   -h, --help             show this help
@@ -51,7 +53,7 @@ TUNNEL_GATEWAY="${TUNNEL_GATEWAY:-}"
 TUNNEL_GW_PORT="${TUNNEL_GW_PORT:-}"
 GATEWAY_SSH_PORT="${GATEWAY_SSH_PORT:-22}"
 TUNNEL_FORWARD="${TUNNEL_FORWARD:-localhost:22}"
-BIND_ADDR="${BIND_ADDR:-0.0.0.0}"
+BIND_ADDR="${BIND_ADDR:-127.0.0.1}"
 SKIP_KEYSCAN=0
 NO_ENABLE=0
 
@@ -177,9 +179,42 @@ fi
 
 # --- 7. operator handoff ------------------------------------------------------------
 log_step "Paste this line into ~${TUNNEL_GATEWAY%%@*}/.ssh/authorized_keys ON THE GATEWAY:"
-printf '\nrestrict,port-forwarding,permitlisten="%s" %s\n\n' \
+# permitlisten pins the key to its claimed port; permitopen pins outbound
+# forwards to a dead end (gateway discard port) — the key is listen-only and
+# cannot be used to jump/pivot through the gateway.
+printf '\nrestrict,port-forwarding,permitlisten="%s",permitopen="127.0.0.1:9" %s\n\n' \
     "$TUNNEL_GW_PORT" "$(cat "${KEY_PATH}.pub")"
 log_info "Then verify:  local  : systemctl status $UNIT_NAME"
 log_info "              gateway: ss -tlnp | grep :$TUNNEL_GW_PORT"
-log_info "              reach  : ssh -p $TUNNEL_GW_PORT <you>@$GW_HOST"
+if [ "$BIND_ADDR" = 127.0.0.1 ]; then
+    log_info "              reach  : ssh -J <you>@$GW_HOST -p $TUNNEL_GW_PORT $TUNNEL_USER@127.0.0.1"
+else
+    log_info "              reach  : ssh -p $TUNNEL_GW_PORT $TUNNEL_USER@$GW_HOST"
+fi
+
+log_step "Client ~/.ssh/config snippet (on the machine you connect FROM):"
+if [ "$BIND_ADDR" = 127.0.0.1 ]; then
+    cat <<EOF
+
+Host $(hostname -s)
+    HostName 127.0.0.1
+    Port $TUNNEL_GW_PORT
+    User $TUNNEL_USER
+    IdentityFile ~/.ssh/<your key for $(hostname -s)>
+    ProxyJump <your-gateway-alias>
+
+EOF
+    log_info "ProxyJump needs YOUR OWN account on $GW_HOST — the tunnel key is"
+    log_info "listen-only (permitopen) and cannot be used as a jump host."
+else
+    cat <<EOF
+
+Host $(hostname -s)
+    HostName $GW_HOST
+    Port $TUNNEL_GW_PORT
+    User $TUNNEL_USER
+    IdentityFile ~/.ssh/<your key for $(hostname -s)>
+
+EOF
+fi
 log_info "Record port $TUNNEL_GW_PORT for $(hostname -s) in PORTS.md (this kit's port registry)"
