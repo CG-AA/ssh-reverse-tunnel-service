@@ -1,0 +1,62 @@
+[Unit]
+Description=SSH Reverse Tunnel
+After=network-online.target ssh.service
+Wants=network-online.target
+# install.sh MUST write the User= drop-in below. A unit without User= runs as
+# root; this assert turns a missing drop-in into a loud start failure instead.
+AssertPathExists=/etc/systemd/system/ssh-reverse-tunnel.service.d/10-user.conf
+# Recovery is 100% systemd's job (no autossh): never let start rate limiting
+# park this unit in 'failed' — it must retry forever.
+StartLimitIntervalSec=0
+
+[Service]
+# Fail the start job if ssh can't even be exec'd (missing binary, bad User=).
+# Needs systemd >= 240 (Ubuntu 20.04+).
+Type=exec
+# User= is intentionally a placeholder here so this file is byte-identical on
+# every machine. install.sh overrides it via
+# /etc/systemd/system/ssh-reverse-tunnel.service.d/10-user.conf
+# ([Service] User=<target>). systemd resolves User= BEFORE EnvironmentFile=,
+# so it cannot live in the env file. 'nobody' fails closed: it cannot read any
+# tunnel key, so a mis-install errors out instead of running as root.
+User=nobody
+# Site-specific settings (gateway, ports, key path) live in the
+# EnvironmentFile (root:root 0600), written by install.sh from
+# ssh-reverse-tunnel.env.example. Edit there, then restart this unit.
+EnvironmentFile=/etc/default/ssh-reverse-tunnel
+# No -q: the journal is the only diagnostic surface for a restart-driven
+# design; LogLevel INFO is silent when healthy and explains every failure.
+# ConnectTimeout bounds the TCP connect and initial key exchange — the only
+# phases ServerAlive* does not cover.
+ExecStart=/usr/bin/ssh -N \
+    -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+    -o ExitOnForwardFailure=yes -o IdentitiesOnly=yes \
+    -o BatchMode=yes -o StrictHostKeyChecking=yes \
+    -o ConnectTimeout=30 \
+    -p ${TUNNEL_PORT} \
+    -R ${TUNNEL_BIND}:${TUNNEL_FORWARD} -i ${TUNNEL_KEY} ${TUNNEL_REMOTE}
+# Any ssh exit (even 0, e.g. a clean server-side disconnect) means the tunnel
+# is down — restart unconditionally. Only `systemctl stop` stops this unit.
+Restart=always
+RestartSec=10
+
+# --- sandboxing (no behavioural change) ---
+NoNewPrivileges=yes
+ProtectSystem=strict
+# read-only /home still allows reading ${TUNNEL_KEY} and ~/.ssh/known_hosts.
+# known_hosts must therefore be seeded by install.sh — the service can never
+# write it (which is also why StrictHostKeyChecking=yes is safe here).
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
