@@ -123,6 +123,18 @@ One tunnel per client host: the unit name, env file, and key path are fixed
 machine, a templated `ssh-reverse-tunnel@.service` with per-instance env files
 is the natural extension point.
 
+## Uninstall
+
+```bash
+sudo ./ssh-reverse-tunnel-service/uninstall.sh              # keeps the key pair
+sudo ./ssh-reverse-tunnel-service/uninstall.sh --purge-key  # removes it too
+```
+
+Stops and disables the service, then removes the unit, the `User=` drop-in,
+and the env file. Gateway-side cleanup is manual (the script prints
+reminders): delete this machine's line from `~tunneler/.ssh/authorized_keys`
+and free the port in your registry.
+
 ## Troubleshooting
 
 | Symptom | Cause / fix |
